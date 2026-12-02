@@ -41,20 +41,21 @@ func TestRepMaxContentDefinedChunkerNewChunkReader(t *testing.T) {
 				)
 
 				for totalRead := 0; totalRead < 1024*1024; {
-					chunk1, err1 := chunkReader1.ReadNextChunk()
+					chunk1, settledChunks1, err1 := chunkReader1.ReadNextChunk()
 					require.NoError(t, err1)
 					require.LessOrEqual(t, 2*1024, len(chunk1))
 					require.Greater(t, 4*1024, len(chunk1))
 
-					chunk2, err2 := chunkReader2.ReadNextChunk()
+					chunk2, settledChunks2, err2 := chunkReader2.ReadNextChunk()
 					require.NoError(t, err2)
 					require.Equal(t, chunk1, chunk2)
+					require.Equal(t, settledChunks1, settledChunks2)
 					totalRead += len(chunk1)
 				}
 
-				_, err1 := chunkReader1.ReadNextChunk()
+				_, _, err1 := chunkReader1.ReadNextChunk()
 				require.Equal(t, io.EOF, err1)
-				_, err2 := chunkReader2.ReadNextChunk()
+				_, _, err2 := chunkReader2.ReadNextChunk()
 				require.Equal(t, io.EOF, err2)
 			}
 		})
@@ -87,20 +88,21 @@ func FuzzRepMaxContentDefinedChunker(f *testing.F) {
 		)
 
 		for totalRead := 0; totalRead < len(data); {
-			chunk1, err1 := chunkReader1.ReadNextChunk()
+			chunk1, settledChunks1, err1 := chunkReader1.ReadNextChunk()
 			require.NoError(t, err1)
 			require.LessOrEqual(t, min(minSizeBytes, len(data)), len(chunk1))
 			require.Greater(t, 2*minSizeBytes, len(chunk1))
 
-			chunk2, err2 := chunkReader2.ReadNextChunk()
+			chunk2, settledChunks2, err2 := chunkReader2.ReadNextChunk()
 			require.NoError(t, err2)
 			require.Equal(t, chunk1, chunk2)
+			require.Equal(t, settledChunks1, settledChunks2)
 			totalRead += len(chunk1)
 		}
 
-		_, err1 := chunkReader1.ReadNextChunk()
+		_, _, err1 := chunkReader1.ReadNextChunk()
 		require.Equal(t, io.EOF, err1)
-		_, err2 := chunkReader2.ReadNextChunk()
+		_, _, err2 := chunkReader2.ReadNextChunk()
 		require.Equal(t, io.EOF, err2)
 	})
 }
@@ -132,7 +134,7 @@ func BenchmarkRepMaxContentDefinedChunker(b *testing.B) {
 		bufferedReader.Reset(reader)
 		chunkReader := chunker.NewChunkReader(bufferedReader)
 		for {
-			if _, err := chunkReader.ReadNextChunk(); err != nil {
+			if _, _, err := chunkReader.ReadNextChunk(); err != nil {
 				if err == io.EOF {
 					break
 				}
@@ -194,7 +196,7 @@ func TestRepMaxContentDefinedChunkerDiscardUpToGuaranteedChunk(t *testing.T) {
 				bufio.NewReaderSize(rand.New(rand.NewSource(seed)), 64*1024),
 			)
 			for remainingBytes := peeker.offset; remainingBytes > 0; {
-				chunk, err := chunkReader.ReadNextChunk()
+				chunk, _, err := chunkReader.ReadNextChunk()
 				require.NoError(t, err)
 				require.GreaterOrEqual(t, remainingBytes, len(chunk))
 				remainingBytes -= len(chunk)

@@ -25,7 +25,7 @@ func NewAsymmetricExtremumContentDefinedChunker(minSizeBytes, maxSizeBytes int) 
 func (c *asymmetricExtremumContentDefinedChunker) NewChunkReader(peeker Peeker) ChunkReader {
 	return &asymmetricExtremumChunkReader{
 		contentDefinedChunker: c,
-		peeker:                peeker,
+		peeker:                errorStoppingPeeker{Peeker: peeker},
 	}
 }
 
@@ -35,27 +35,27 @@ func (c *asymmetricExtremumContentDefinedChunker) GetMaximumPeekSizeBytes() int 
 
 type asymmetricExtremumChunkReader struct {
 	contentDefinedChunker *asymmetricExtremumContentDefinedChunker
-	peeker                Peeker
+	peeker                errorStoppingPeeker
 
 	previousChunkSizeBytes int
 }
 
-func (r *asymmetricExtremumChunkReader) ReadNextChunk() ([]byte, error) {
+func (r *asymmetricExtremumChunkReader) ReadNextChunk() ([]byte, int, error) {
 	// Discard data that was handed out by the previous call.
 	discardedSizeBytes, err := r.peeker.Discard(r.previousChunkSizeBytes)
 	r.previousChunkSizeBytes -= discardedSizeBytes
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// Gain access to the data corresponding to the next chunk(s).
 	c := r.contentDefinedChunker
 	d, err := r.peeker.Peek(c.maxSizeBytes)
 	if err != nil && err != io.EOF {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(d) == 0 {
-		return nil, io.EOF
+		return nil, 0, io.EOF
 	}
 
 	// Process eight bytes per iteration.
@@ -98,7 +98,7 @@ func (r *asymmetricExtremumChunkReader) ReadNextChunk() ([]byte, error) {
 		}
 		if i+8 >= maxPosition {
 			r.previousChunkSizeBytes = maxPosition
-			return d[:maxPosition], nil
+			return d[:maxPosition], 1, nil
 		}
 	}
 
@@ -107,7 +107,7 @@ func (r *asymmetricExtremumChunkReader) ReadNextChunk() ([]byte, error) {
 		if d[i] <= maxValue {
 			if i+1 == maxPosition {
 				r.previousChunkSizeBytes = maxPosition
-				return d[:maxPosition], nil
+				return d[:maxPosition], 1, nil
 			}
 		} else {
 			maxValue = d[i]
@@ -115,6 +115,17 @@ func (r *asymmetricExtremumChunkReader) ReadNextChunk() ([]byte, error) {
 		}
 		i++
 	}
+	// No cutting point was found. The chunk only settles if it is
+	// the maximum size, as opposed to being truncated by end-of-file.
+	// Chunks ending at a cutting point only depend on the data
+	// contained in them, meaning they always settle immediately.
+	//
+	// As the input can't grow after end-of-file is observed, a
+	// truncated chunk is always the final chunk. There is thus no
+	// need to keep track of whether subsequent chunks are settled.
 	r.previousChunkSizeBytes = len(d)
-	return d, nil
+	if len(d) < c.maxSizeBytes {
+		return d, 0, nil
+	}
+	return d, 1, nil
 }

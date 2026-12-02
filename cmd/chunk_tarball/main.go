@@ -54,7 +54,7 @@ func main() {
 		r := c.NewChunkReader(bufio.NewReaderSize(pr, 16*1024*1024))
 
 		for {
-			chunk, err := r.ReadNextChunk()
+			chunk, _, err := r.ReadNextChunk()
 			if err != nil {
 				if err == io.EOF {
 					pr.Close()
