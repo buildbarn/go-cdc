@@ -76,9 +76,10 @@ func TestBytesPeeker(t *testing.T) {
 				bufio.NewReaderSize(bytes.NewReader(data), chunker.GetMaximumPeekSizeBytes()),
 			)
 			for {
-				chunk1, err1 := chunkReader1.ReadNextChunk()
-				chunk2, err2 := chunkReader2.ReadNextChunk()
+				chunk1, settledChunks1, err1 := chunkReader1.ReadNextChunk()
+				chunk2, settledChunks2, err2 := chunkReader2.ReadNextChunk()
 				require.Equal(t, chunk2, chunk1)
+				require.Equal(t, settledChunks2, settledChunks1)
 				require.Equal(t, err2, err1)
 				if err1 == io.EOF {
 					break

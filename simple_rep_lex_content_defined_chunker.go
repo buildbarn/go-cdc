@@ -39,7 +39,7 @@ func NewSimpleRepLexContentDefinedChunker(substitutionBox *SubstitutionBox, minS
 func (c *simpleRepLexContentDefinedChunker) NewChunkReader(peeker Peeker) ChunkReader {
 	return &simpleRepLexChunkReader{
 		contentDefinedChunker: c,
-		peeker:                peeker,
+		peeker:                errorStoppingPeeker{Peeker: peeker},
 	}
 }
 
@@ -49,17 +49,18 @@ func (c *simpleRepLexContentDefinedChunker) GetMaximumPeekSizeBytes() int {
 
 type simpleRepLexChunkReader struct {
 	contentDefinedChunker *simpleRepLexContentDefinedChunker
-	peeker                Peeker
+	peeker                errorStoppingPeeker
+	settlementTracker
 
 	previousChunkSizeBytes int
 }
 
-func (r *simpleRepLexChunkReader) ReadNextChunk() ([]byte, error) {
+func (r *simpleRepLexChunkReader) ReadNextChunk() ([]byte, int, error) {
 	// Discard data that was handed out by the previous call.
 	discardedSizeBytes, err := r.peeker.Discard(r.previousChunkSizeBytes)
 	r.previousChunkSizeBytes -= discardedSizeBytes
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// Gain access to the data corresponding to the next chunk(s).
@@ -70,28 +71,43 @@ func (r *simpleRepLexChunkReader) ReadNextChunk() ([]byte, error) {
 	c := r.contentDefinedChunker
 	d, err := r.peeker.Peek(c.peekSizeBytes)
 	if err != nil && err != io.EOF {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(d) < 2*c.minSizeBytes {
 		if len(d) == 0 {
-			return nil, io.EOF
+			return nil, 0, io.EOF
 		}
 		r.previousChunkSizeBytes = len(d)
-		return d, nil
+		return d, r.settleAfter(len(d), c.peekSizeBytes), nil
 	}
 
 	// Scan the horizon to see if there's a more suitable position
 	// at which we should cut.
+	//
+	// The first scan that terminates before reaching the end of
+	// the input determines how much data the resulting chunk
+	// depends on. If none of them do, the chunk depends on the
+	// full horizon.
+	requiredSizeBytes := -1
 	for {
 		bestChunkSizeBytes := c.minSizeBytes
-		for i := c.minSizeBytes + 1; i <= min(len(d)-c.minSizeBytes, bestChunkSizeBytes+c.minSizeBytes-1); i++ {
+		i := c.minSizeBytes + 1
+		for ; i <= min(len(d)-c.minSizeBytes, bestChunkSizeBytes+c.minSizeBytes-1); i++ {
 			if c.compareBytes(d[bestChunkSizeBytes:][:c.minSizeBytes], d[i:][:c.minSizeBytes]) < 0 {
 				bestChunkSizeBytes = i
 			}
 		}
+		if requiredSizeBytes < 0 && i == bestChunkSizeBytes+c.minSizeBytes {
+			// The last comparison performed accessed
+			// data up to this offset.
+			requiredSizeBytes = bestChunkSizeBytes + 2*c.minSizeBytes - 1
+		}
 		if bestChunkSizeBytes < 2*c.minSizeBytes {
 			r.previousChunkSizeBytes = bestChunkSizeBytes
-			return d[:bestChunkSizeBytes], nil
+			if requiredSizeBytes < 0 {
+				requiredSizeBytes = c.peekSizeBytes
+			}
+			return d[:bestChunkSizeBytes], r.settleAfter(bestChunkSizeBytes, requiredSizeBytes), nil
 		}
 
 		// If we were to cut at the most suitable position within

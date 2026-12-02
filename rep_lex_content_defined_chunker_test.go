@@ -158,12 +158,12 @@ func TestRepLexContentDefinedChunkerNewChunkReader(t *testing.T) {
 				)
 
 				for _, cut := range testCase.cuts {
-					chunk, err := chunkReader.ReadNextChunk()
+					chunk, _, err := chunkReader.ReadNextChunk()
 					require.NoError(t, err)
 					require.Len(t, chunk, cut)
 				}
 
-				_, err := chunkReader.ReadNextChunk()
+				_, _, err := chunkReader.ReadNextChunk()
 				require.Equal(t, io.EOF, err)
 			})
 		}
@@ -197,21 +197,28 @@ func TestRepLexContentDefinedChunkerNewChunkReader(t *testing.T) {
 						bufio.NewReaderSize(io.LimitReader(r2, 1024*1024), 64*1024),
 					)
 
+					// RepLexCDC stops comparing sequences at the first byte that
+					// differs, while SimpleRepLexCDC always compares minSizeBytes.
+					// RepLexCDC may therefore settle chunks earlier, but never later.
+					var totalSettledChunks1, totalSettledChunks2 int
 					for totalRead := 0; totalRead < 1024*1024; {
-						chunk1, err1 := chunkReader1.ReadNextChunk()
+						chunk1, settledChunks1, err1 := chunkReader1.ReadNextChunk()
 						require.NoError(t, err1)
 						require.LessOrEqual(t, 2*1024, len(chunk1))
 						require.Greater(t, 4*1024, len(chunk1))
 
-						chunk2, err2 := chunkReader2.ReadNextChunk()
+						chunk2, settledChunks2, err2 := chunkReader2.ReadNextChunk()
 						require.NoError(t, err2)
 						require.Equal(t, chunk1, chunk2)
+						totalSettledChunks1 += settledChunks1
+						totalSettledChunks2 += settledChunks2
+						require.GreaterOrEqual(t, totalSettledChunks2, totalSettledChunks1)
 						totalRead += len(chunk1)
 					}
 
-					_, err1 := chunkReader1.ReadNextChunk()
+					_, _, err1 := chunkReader1.ReadNextChunk()
 					require.Equal(t, io.EOF, err1)
-					_, err2 := chunkReader2.ReadNextChunk()
+					_, _, err2 := chunkReader2.ReadNextChunk()
 					require.Equal(t, io.EOF, err2)
 				}
 			})
@@ -248,21 +255,28 @@ func FuzzRepLexContentDefinedChunker(f *testing.F) {
 			bufio.NewReader(bytes.NewBuffer(data)),
 		)
 
+		// RepLexCDC stops comparing sequences at the first byte that
+		// differs, while SimpleRepLexCDC always compares minSizeBytes.
+		// RepLexCDC may therefore settle chunks earlier, but never later.
+		var totalSettledChunks1, totalSettledChunks2 int
 		for totalRead := 0; totalRead < len(data); {
-			chunk1, err1 := chunkReader1.ReadNextChunk()
+			chunk1, settledChunks1, err1 := chunkReader1.ReadNextChunk()
 			require.NoError(t, err1)
 			require.LessOrEqual(t, min(minSizeBytes, len(data)), len(chunk1))
 			require.Greater(t, 2*minSizeBytes, len(chunk1))
 
-			chunk2, err2 := chunkReader2.ReadNextChunk()
+			chunk2, settledChunks2, err2 := chunkReader2.ReadNextChunk()
 			require.NoError(t, err2)
 			require.Equal(t, chunk1, chunk2)
+			totalSettledChunks1 += settledChunks1
+			totalSettledChunks2 += settledChunks2
+			require.GreaterOrEqual(t, totalSettledChunks2, totalSettledChunks1)
 			totalRead += len(chunk1)
 		}
 
-		_, err1 := chunkReader1.ReadNextChunk()
+		_, _, err1 := chunkReader1.ReadNextChunk()
 		require.Equal(t, io.EOF, err1)
-		_, err2 := chunkReader2.ReadNextChunk()
+		_, _, err2 := chunkReader2.ReadNextChunk()
 		require.Equal(t, io.EOF, err2)
 	})
 }

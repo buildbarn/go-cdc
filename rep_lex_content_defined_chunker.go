@@ -58,12 +58,13 @@ func NewRepLexContentDefinedChunker(substitutionBox *SubstitutionBox, minSizeByt
 
 func (c *repLexContentDefinedChunker) NewChunkReader(peeker Peeker) ChunkReader {
 	return &repLexChunkReader{
-		contentDefinedChunker: c,
-		peeker:                peeker,
-		completeChunks:        make([]int, 0, c.peekSizeBytes/c.minSizeBytes),
-		oldChunks:             make([]repLexIncompleteChunks, 0, 64),
-		firstBestChunks:       repLexIncompleteChunks{},
-		currentChunk:          1,
+		contentDefinedChunker:      c,
+		peeker:                     errorStoppingPeeker{Peeker: peeker},
+		completeChunks:             make([]int, 0, c.peekSizeBytes/c.minSizeBytes),
+		completeChunkSettleOffsets: make([]int64, 0, c.peekSizeBytes/c.minSizeBytes),
+		oldChunks:                  make([]repLexIncompleteChunks, 0, 64),
+		firstBestChunks:            repLexIncompleteChunks{},
+		currentChunk:               1,
 	}
 }
 
@@ -73,7 +74,8 @@ func (c *repLexContentDefinedChunker) GetMaximumPeekSizeBytes() int {
 
 type repLexChunkReader struct {
 	contentDefinedChunker *repLexContentDefinedChunker
-	peeker                Peeker
+	peeker                errorStoppingPeeker
+	settlementTracker
 
 	// The size of the previous chunk returned by ReadNextChunk().
 	// This amount of data will be discarded from the input stream
@@ -84,6 +86,11 @@ type repLexChunkReader struct {
 	// length. For each chunk, its size is stored. Chunks are stored
 	// in reverse order, so that they can be popped from the end.
 	completeChunks []int
+
+	// For each of the chunks in completeChunks, the offset in the
+	// input up to which data needs to be returned for the chunk to
+	// become settled.
+	completeChunkSettleOffsets []int64
 
 	// List of cutting points that will determine the length of
 	// future chunks. The data after the positions of the cutting
@@ -113,12 +120,12 @@ type repLexChunkReader struct {
 	matchLength int
 }
 
-func (r *repLexChunkReader) ReadNextChunk() ([]byte, error) {
+func (r *repLexChunkReader) ReadNextChunk() ([]byte, int, error) {
 	// Discard data that was handed out by the previous call.
 	discardedSizeBytes, err := r.peeker.Discard(r.previousChunkSizeBytes)
 	r.previousChunkSizeBytes -= discardedSizeBytes
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// If the previous iteration yielded multiple chunks, we can
@@ -131,11 +138,13 @@ func (r *repLexChunkReader) ReadNextChunk() ([]byte, error) {
 		firstChunk := completeChunks[len(completeChunks)-1]
 		d, err := r.peeker.Peek(firstChunk)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		r.previousChunkSizeBytes = firstChunk
 		r.completeChunks = completeChunks[:len(completeChunks)-1]
-		return d, nil
+		settleOffset := r.completeChunkSettleOffsets[len(r.completeChunkSettleOffsets)-1]
+		r.completeChunkSettleOffsets = r.completeChunkSettleOffsets[:len(r.completeChunkSettleOffsets)-1]
+		return d, r.settleAt(firstChunk, settleOffset), nil
 	}
 
 	// Gain access to the data corresponding to the next chunk(s).
@@ -146,18 +155,20 @@ func (r *repLexChunkReader) ReadNextChunk() ([]byte, error) {
 	c := r.contentDefinedChunker
 	d, err := r.peeker.Peek(c.peekSizeBytes)
 	if err != nil && err != io.EOF {
-		return nil, err
+		return nil, 0, err
 	}
 	minSizeBytes := c.minSizeBytes
 	if len(d) < 2*minSizeBytes {
 		if len(d) == 0 {
-			return nil, io.EOF
+			return nil, 0, io.EOF
 		}
 		r.previousChunkSizeBytes = len(d)
-		return d, nil
+		return d, r.settleAfter(len(d), c.peekSizeBytes), nil
 	}
 
 	// Continue processing input where the previous call left off.
+	completeChunkSettleOffsets := r.completeChunkSettleOffsets
+	var completedRegionSizeBytes int
 	uncompletedRegion := d[minSizeBytes:]
 	oldChunks := r.oldChunks
 	firstBestChunks := r.firstBestChunks
@@ -303,6 +314,7 @@ MatchSlow:
 			// the beginning.
 			currentChunk += matchLength + 1
 			if currentChunk >= firstBestChunks.last+minSizeBytes {
+				completedRegionSizeBytes = currentChunk
 				goto CompleteChunks
 			}
 			matchLength = 0
@@ -327,6 +339,7 @@ MatchSlow:
 				// current candidate should still be respected
 				// to make computation of the period work.
 				period := currentChunk - lastBestChunk
+				completedRegionSizeBytes = currentChunk + matchLength
 				lastBestChunk = currentChunk
 				currentChunk += period
 				if currentChunk >= firstBestChunks.last+minSizeBytes {
@@ -346,6 +359,12 @@ MatchSlow:
 		// Perform a reverse pass against all obtained cutting
 		// points to select ones that are at least minSizeBytes
 		// apart.
+		//
+		// Completing these chunks required inspecting data up to
+		// completedRegionSizeBytes into the uncompleted region.
+		// Once that data has been returned, these chunks become
+		// settled.
+		settleOffset := r.getChunkOffset() + int64(len(d)-len(uncompletedRegion)+completedRegionSizeBytes)
 		uncompletedRegion = uncompletedRegion[minSizeBytes+firstBestChunks.last:]
 		previousCompleteChunksCount := len(completeChunks)
 		for i := len(oldChunks) - 1; firstBestChunks.last >= minSizeBytes; i-- {
@@ -363,6 +382,9 @@ MatchSlow:
 		}
 		completeChunks = append(completeChunks, minSizeBytes+firstBestChunks.last)
 		slices.Reverse(completeChunks[previousCompleteChunksCount:])
+		for len(completeChunkSettleOffsets) < len(completeChunks) {
+			completeChunkSettleOffsets = append(completeChunkSettleOffsets, settleOffset)
+		}
 
 		// Reinitialize, so that we compute chunks following the
 		// ones that were completed.
@@ -379,10 +401,14 @@ MatchSlow:
 
 	// Processed the full horizon. Return the first chunk.
 	var firstChunk int
+	var settleOffset int64
 	if len(completeChunks) > 0 {
 		slices.Reverse(completeChunks)
 		firstChunk = completeChunks[len(completeChunks)-1]
 		completeChunks = completeChunks[:len(completeChunks)-1]
+		slices.Reverse(completeChunkSettleOffsets)
+		settleOffset = completeChunkSettleOffsets[len(completeChunkSettleOffsets)-1]
+		completeChunkSettleOffsets = completeChunkSettleOffsets[:len(completeChunkSettleOffsets)-1]
 	} else {
 		// The process above did not yield any complete chunks,
 		// either because we reached the end of the file or the
@@ -426,6 +452,11 @@ MatchSlow:
 		// sufficiently large horizon, this should only occur
 		// rarely.
 		firstChunk = minSizeBytes + firstBestChunks.last
+
+		// The cutting point selected above depends on all data
+		// in the horizon. If the horizon was truncated by
+		// end-of-file, the chunk will thus never settle.
+		settleOffset = r.getChunkOffset() + int64(c.peekSizeBytes)
 		oldChunks = oldChunks[:0]
 		firstBestChunks = repLexIncompleteChunks{}
 		lastBestChunk = 0
@@ -434,10 +465,11 @@ MatchSlow:
 	}
 	r.previousChunkSizeBytes = firstChunk
 	r.completeChunks = completeChunks
+	r.completeChunkSettleOffsets = completeChunkSettleOffsets
 	r.oldChunks = oldChunks
 	r.firstBestChunks = firstBestChunks
 	r.lastBestChunk = lastBestChunk
 	r.currentChunk = currentChunk
 	r.matchLength = matchLength
-	return d[:firstChunk], nil
+	return d[:firstChunk], r.settleAt(firstChunk, settleOffset), nil
 }

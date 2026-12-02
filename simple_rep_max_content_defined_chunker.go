@@ -28,7 +28,7 @@ func NewSimpleRepMaxContentDefinedChunker(gearTable *GearTable, minSizeBytes, ho
 func (c *simpleRepMaxContentDefinedChunker) NewChunkReader(peeker Peeker) ChunkReader {
 	return &simpleRepMaxChunkReader{
 		contentDefinedChunker: c,
-		peeker:                peeker,
+		peeker:                errorStoppingPeeker{Peeker: peeker},
 	}
 }
 
@@ -38,17 +38,18 @@ func (c *simpleRepMaxContentDefinedChunker) GetMaximumPeekSizeBytes() int {
 
 type simpleRepMaxChunkReader struct {
 	contentDefinedChunker *simpleRepMaxContentDefinedChunker
-	peeker                Peeker
+	peeker                errorStoppingPeeker
+	settlementTracker
 
 	previousChunkSizeBytes int
 }
 
-func (r *simpleRepMaxChunkReader) ReadNextChunk() ([]byte, error) {
+func (r *simpleRepMaxChunkReader) ReadNextChunk() ([]byte, int, error) {
 	// Discard data that was handed out by the previous call.
 	discardedSizeBytes, err := r.peeker.Discard(r.previousChunkSizeBytes)
 	r.previousChunkSizeBytes -= discardedSizeBytes
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// Gain access to the data corresponding to the next chunk(s).
@@ -59,14 +60,14 @@ func (r *simpleRepMaxChunkReader) ReadNextChunk() ([]byte, error) {
 	c := r.contentDefinedChunker
 	d, err := r.peeker.Peek(c.peekSizeBytes)
 	if err != nil && err != io.EOF {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(d) < 2*c.minSizeBytes {
 		if len(d) == 0 {
-			return nil, io.EOF
+			return nil, 0, io.EOF
 		}
 		r.previousChunkSizeBytes = len(d)
-		return d, nil
+		return d, r.settleAfter(len(d), c.peekSizeBytes), nil
 	}
 	d = d[:len(d)-c.minSizeBytes]
 
@@ -80,12 +81,30 @@ func (r *simpleRepMaxChunkReader) ReadNextChunk() ([]byte, error) {
 
 	// Scan the horizon to see if there's a more suitable position
 	// at which we should cut.
+	//
+	// The first scan that terminates before reaching the end of
+	// the input determines how much data the resulting chunk
+	// depends on: the data up to the most preferable cutting point
+	// it found, followed by minSizeBytes of data in which no better
+	// cutting point was found. Inputs that are truncated beyond
+	// that point yield the same chunk, as scanning still finds the
+	// same cutting point. If none of the scans terminate, the chunk
+	// depends on the full horizon.
+	requiredSizeBytes := -1
 	for {
 		hash := initialHash
 		bestHash := hash
 		bestCutOffsetBytes := 0
+		//
+		// There is no need to consider cutting points that are
+		// minSizeBytes or more after the most preferable one.
+		// Even if such a cutting point were more preferable,
+		// repeating the search would yield the same result.
 		for i, b := range d[c.minSizeBytes:] {
-			if i >= bestCutOffsetBytes+c.minSizeBytes {
+			if i >= bestCutOffsetBytes+c.minSizeBytes-1 {
+				if requiredSizeBytes < 0 {
+					requiredSizeBytes = 2*c.minSizeBytes + bestCutOffsetBytes
+				}
 				break
 			}
 			hash = (hash << 1) + gear[b]
@@ -97,7 +116,10 @@ func (r *simpleRepMaxChunkReader) ReadNextChunk() ([]byte, error) {
 		if bestCutOffsetBytes < c.minSizeBytes {
 			bestChunkSizeBytes := c.minSizeBytes + bestCutOffsetBytes
 			r.previousChunkSizeBytes = bestChunkSizeBytes
-			return d[:bestChunkSizeBytes], nil
+			if requiredSizeBytes < 0 {
+				requiredSizeBytes = c.peekSizeBytes
+			}
+			return d[:bestChunkSizeBytes], r.settleAfter(bestChunkSizeBytes, requiredSizeBytes), nil
 		}
 
 		// If we were to cut at the most suitable position within

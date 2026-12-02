@@ -27,7 +27,7 @@ func NewSimpleMaxContentDefinedChunker(gearTable *GearTable, minSizeBytes, maxSi
 func (c *simpleMaxContentDefinedChunker) NewChunkReader(peeker Peeker) ChunkReader {
 	return &simpleMaxChunkReader{
 		contentDefinedChunker: c,
-		peeker:                peeker,
+		peeker:                errorStoppingPeeker{Peeker: peeker},
 	}
 }
 
@@ -37,17 +37,18 @@ func (c *simpleMaxContentDefinedChunker) GetMaximumPeekSizeBytes() int {
 
 type simpleMaxChunkReader struct {
 	contentDefinedChunker *simpleMaxContentDefinedChunker
-	peeker                Peeker
+	peeker                errorStoppingPeeker
+	settlementTracker
 
 	previousChunkSizeBytes int
 }
 
-func (r *simpleMaxChunkReader) ReadNextChunk() ([]byte, error) {
+func (r *simpleMaxChunkReader) ReadNextChunk() ([]byte, int, error) {
 	// Discard data that was handed out by the previous call.
 	discardedSizeBytes, err := r.peeker.Discard(r.previousChunkSizeBytes)
 	r.previousChunkSizeBytes -= discardedSizeBytes
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// Gain access to the data corresponding to the next chunk(s).
@@ -58,14 +59,14 @@ func (r *simpleMaxChunkReader) ReadNextChunk() ([]byte, error) {
 	c := r.contentDefinedChunker
 	d, err := r.peeker.Peek(c.peekSizeBytes)
 	if err != nil && err != io.EOF {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(d) < 2*c.minSizeBytes {
 		if len(d) == 0 {
-			return nil, io.EOF
+			return nil, 0, io.EOF
 		}
 		r.previousChunkSizeBytes = len(d)
-		return d, nil
+		return d, r.settleAfter(len(d), c.peekSizeBytes), nil
 	}
 	d = d[:len(d)-c.minSizeBytes]
 
@@ -89,7 +90,9 @@ func (r *simpleMaxChunkReader) ReadNextChunk() ([]byte, error) {
 		}
 	}
 
+	// The chunk depends on all data in the peek window, meaning it
+	// settles once that has been returned.
 	bestChunkSizeBytes := c.minSizeBytes + bestCutOffsetBytes
 	r.previousChunkSizeBytes = bestChunkSizeBytes
-	return d[:bestChunkSizeBytes], nil
+	return d[:bestChunkSizeBytes], r.settleAfter(bestChunkSizeBytes, c.peekSizeBytes), nil
 }
