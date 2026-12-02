@@ -142,7 +142,7 @@ func (r *fastChunkReader) ReadNextChunk() ([]byte, error) {
 		for ; i < len(hashRegion); i++ {
 			hash = (hash << 1) + gear[hashRegion[i]]
 			if hash&c.maskS == 0 {
-				r.previousChunkSizeBytes = c.minSizeBytes + i
+				r.previousChunkSizeBytes = c.minSizeBytes + i + 1
 				return d[:r.previousChunkSizeBytes], nil
 			}
 		}
@@ -204,7 +204,7 @@ func (r *fastChunkReader) ReadNextChunk() ([]byte, error) {
 		for ; i < len(hashRegion); i++ {
 			hash = (hash << 1) + gear[hashRegion[i]]
 			if hash&c.maskL == 0 {
-				r.previousChunkSizeBytes = c.normalSizeBytes + i
+				r.previousChunkSizeBytes = c.normalSizeBytes + i + 1
 				return d[:r.previousChunkSizeBytes], nil
 			}
 		}
@@ -268,7 +268,7 @@ func (r *fastChunkReader) ReadNextChunk() ([]byte, error) {
 		for ; i < len(hashRegion); i++ {
 			hash = (hash << 1) + gear[hashRegion[i]]
 			if hash&c.maskS == 0 {
-				r.previousChunkSizeBytes = c.minSizeBytes + i
+				r.previousChunkSizeBytes = c.minSizeBytes + i + 1
 				return d[:r.previousChunkSizeBytes], nil
 			}
 		}
