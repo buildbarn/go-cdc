@@ -44,9 +44,10 @@ func NewRepMaxContentDefinedChunker(gearTable *GearTable, minSizeBytes, horizonS
 
 func (c *repMaxContentDefinedChunker) NewChunkReader(peeker Peeker) ChunkReader {
 	return &repMaxChunkReader{
-		contentDefinedChunker: c,
-		peeker:                peeker,
-		completeChunks:        make([]int, 0, c.peekSizeBytes/c.minSizeBytes),
+		contentDefinedChunker:      c,
+		peeker:                     errorStoppingPeeker{Peeker: peeker},
+		completeChunks:             make([]int, 0, c.peekSizeBytes/c.minSizeBytes),
+		completeChunkSettleOffsets: make([]int64, 0, c.peekSizeBytes/c.minSizeBytes),
 		// Even though this list can grow to become proportional
 		// to the size of the horizon, this is highly unlikely.
 		// As we progress, it becomes increasingly harder to
@@ -165,7 +166,8 @@ func (c *repMaxContentDefinedChunker) GetMaximumPeekSizeBytes() int {
 
 type repMaxChunkReader struct {
 	contentDefinedChunker *repMaxContentDefinedChunker
-	peeker                Peeker
+	peeker                errorStoppingPeeker
+	settlementTracker
 
 	// The size of the previous chunk returned by ReadNextChunk().
 	// This amount of data will be discarded from the input stream
@@ -176,6 +178,11 @@ type repMaxChunkReader struct {
 	// length. For each chunk, its size is stored. Chunks are stored
 	// in reverse order, so that they can be popped from the end.
 	completeChunks []int
+
+	// For each of the chunks in completeChunks, the offset in the
+	// input up to which data needs to be returned for the chunk to
+	// become settled.
+	completeChunkSettleOffsets []int64
 
 	// List of cutting points that will determine the length of
 	// future chunks. The hashes at the positions of the cutting
@@ -198,12 +205,12 @@ type repMaxChunkReader struct {
 	bestHash uint64
 }
 
-func (r *repMaxChunkReader) ReadNextChunk() ([]byte, error) {
+func (r *repMaxChunkReader) ReadNextChunk() ([]byte, int, error) {
 	// Discard data that was handed out by the previous call.
 	discardedSizeBytes, err := r.peeker.Discard(r.previousChunkSizeBytes)
 	r.previousChunkSizeBytes -= discardedSizeBytes
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// If the previous iteration yielded multiple chunks, we can
@@ -216,11 +223,13 @@ func (r *repMaxChunkReader) ReadNextChunk() ([]byte, error) {
 		firstChunk := completeChunks[len(completeChunks)-1]
 		d, err := r.peeker.Peek(firstChunk)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		r.previousChunkSizeBytes = firstChunk
 		r.completeChunks = completeChunks[:len(completeChunks)-1]
-		return d, nil
+		settleOffset := r.completeChunkSettleOffsets[len(r.completeChunkSettleOffsets)-1]
+		r.completeChunkSettleOffsets = r.completeChunkSettleOffsets[:len(r.completeChunkSettleOffsets)-1]
+		return d, r.settleAt(firstChunk, settleOffset), nil
 	}
 
 	// Gain access to the data corresponding to the next chunk(s).
@@ -229,16 +238,17 @@ func (r *repMaxChunkReader) ReadNextChunk() ([]byte, error) {
 	// all chunks of the file are at least minSizeBytes in size,
 	// assuming the file is as well.
 	c := r.contentDefinedChunker
+	completeChunkSettleOffsets := r.completeChunkSettleOffsets
 	d, err := r.peeker.Peek(c.peekSizeBytes)
 	if err != nil && err != io.EOF {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(d) < 2*c.minSizeBytes {
 		if len(d) == 0 {
-			return nil, io.EOF
+			return nil, 0, io.EOF
 		}
 		r.previousChunkSizeBytes = len(d)
-		return d, nil
+		return d, r.settleAfter(len(d), c.peekSizeBytes), nil
 	}
 	d = d[:len(d)-c.minSizeBytes]
 
@@ -265,6 +275,7 @@ func (r *repMaxChunkReader) ReadNextChunk() ([]byte, error) {
 	}
 
 	uncompletedRegion := d[c.minSizeBytes+currentChunk:]
+	completedSizeBytes := 0
 	for {
 		// Start hashing data where the previous call left off.
 		// Stop hashing before the distance between two
@@ -363,6 +374,24 @@ func (r *repMaxChunkReader) ReadNextChunk() ([]byte, error) {
 			completeChunks = append(completeChunks, c.minSizeBytes+nextChunk)
 			slices.Reverse(completeChunks[previousCompleteChunksCount:])
 
+			// The chunks that were just completed end at the
+			// most preferable cutting point, as there are no
+			// better ones within minSizeBytes after it. Once
+			// this region has been returned, these chunks
+			// become settled.
+			//
+			// This is identical to the simple algorithm,
+			// where each of these chunks settles once
+			// minSizeBytes past the cutting point it scanned
+			// up to have been returned.
+			for _, sizeBytes := range completeChunks[previousCompleteChunksCount:] {
+				completedSizeBytes += sizeBytes
+			}
+			settleOffset := r.getChunkOffset() + int64(completedSizeBytes+c.minSizeBytes)
+			for len(completeChunkSettleOffsets) < len(completeChunks) {
+				completeChunkSettleOffsets = append(completeChunkSettleOffsets, settleOffset)
+			}
+
 			oldChunks = oldChunks[:1]
 			currentChunk = 0
 			currentHash = (currentHash << 1) + gear[uncompletedRegion[len(hashRegion)]]
@@ -377,10 +406,14 @@ func (r *repMaxChunkReader) ReadNextChunk() ([]byte, error) {
 	// Processed the full horizon. Return the first chunk.
 	incompleteChunks := append(oldChunks, currentChunk)
 	var firstChunk int
+	var settleOffset int64
 	if len(completeChunks) > 0 {
 		slices.Reverse(completeChunks)
 		firstChunk = completeChunks[len(completeChunks)-1]
 		completeChunks = completeChunks[:len(completeChunks)-1]
+		slices.Reverse(completeChunkSettleOffsets)
+		settleOffset = completeChunkSettleOffsets[len(completeChunkSettleOffsets)-1]
+		completeChunkSettleOffsets = completeChunkSettleOffsets[:len(completeChunkSettleOffsets)-1]
 	} else {
 		// The process above did not yield any complete chunks,
 		// either because we reached the end of the file or the
@@ -398,6 +431,11 @@ func (r *repMaxChunkReader) ReadNextChunk() ([]byte, error) {
 			}
 		}
 		firstChunk = c.minSizeBytes + incompleteChunks[firstChunkIndex]
+
+		// The cutting point selected above depends on all data
+		// in the horizon. If the horizon was truncated by
+		// end-of-file, the chunk will thus never settle.
+		settleOffset = r.getChunkOffset() + int64(c.peekSizeBytes)
 
 		// There will be potential cutting points after the
 		// selected one that are no longer eligible, as those
@@ -477,8 +515,9 @@ func (r *repMaxChunkReader) ReadNextChunk() ([]byte, error) {
 	}
 	r.previousChunkSizeBytes = firstChunk
 	r.completeChunks = completeChunks
+	r.completeChunkSettleOffsets = completeChunkSettleOffsets
 	r.incompleteChunks = incompleteChunks
 	r.currentHash = currentHash
 	r.bestHash = bestHash
-	return d[:firstChunk], nil
+	return d[:firstChunk], r.settleAt(firstChunk, settleOffset), nil
 }

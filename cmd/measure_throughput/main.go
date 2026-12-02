@@ -39,7 +39,7 @@ func main() {
 				}
 				r := c.NewChunkReader(br)
 				for {
-					chunk, err := r.ReadNextChunk()
+					chunk, _, err := r.ReadNextChunk()
 					if err != nil {
 						if err == io.EOF {
 							break

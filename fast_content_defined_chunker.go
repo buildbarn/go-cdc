@@ -51,7 +51,7 @@ func NewFastContentDefinedChunker(gearTable *GearTable, normalSizeBytes int) Con
 func (c *fastContentDefinedChunker) NewChunkReader(peeker Peeker) ChunkReader {
 	return &fastChunkReader{
 		contentDefinedChunker: c,
-		peeker:                peeker,
+		peeker:                errorStoppingPeeker{Peeker: peeker},
 	}
 }
 
@@ -61,24 +61,24 @@ func (c *fastContentDefinedChunker) GetMaximumPeekSizeBytes() int {
 
 type fastChunkReader struct {
 	contentDefinedChunker *fastContentDefinedChunker
-	peeker                Peeker
+	peeker                errorStoppingPeeker
 
 	previousChunkSizeBytes int
 }
 
-func (r *fastChunkReader) ReadNextChunk() ([]byte, error) {
+func (r *fastChunkReader) ReadNextChunk() ([]byte, int, error) {
 	// Discard data that was handed out by the previous call.
 	discardedSizeBytes, err := r.peeker.Discard(r.previousChunkSizeBytes)
 	r.previousChunkSizeBytes -= discardedSizeBytes
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// Gain access to the data corresponding to the next chunk(s).
 	c := r.contentDefinedChunker
 	d, err := r.peeker.Peek(c.maxSizeBytes)
 	if err != nil && err != io.EOF {
-		return nil, err
+		return nil, 0, err
 	}
 
 	gear := &c.gearTable.values
@@ -93,49 +93,49 @@ func (r *fastChunkReader) ReadNextChunk() ([]byte, error) {
 			h := (hash << 1) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 1
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[1]]
 			h = (hash << 2) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 2
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[2]]
 			h = (hash << 3) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 3
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[3]]
 			h = (hash << 4) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 4
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[4]]
 			h = (hash << 5) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 5
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[5]]
 			h = (hash << 6) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 6
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[6]]
 			h = (hash << 7) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 7
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[7]]
 			h = (hash << 8) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 8
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			hash = h
 		}
@@ -143,7 +143,7 @@ func (r *fastChunkReader) ReadNextChunk() ([]byte, error) {
 			hash = (hash << 1) + gear[hashRegion[i]]
 			if hash&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 1
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 		}
 
@@ -155,49 +155,49 @@ func (r *fastChunkReader) ReadNextChunk() ([]byte, error) {
 			h := (hash << 1) + s
 			if h&c.maskL == 0 {
 				r.previousChunkSizeBytes = c.normalSizeBytes + i + 1
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[1]]
 			h = (hash << 2) + s
 			if h&c.maskL == 0 {
 				r.previousChunkSizeBytes = c.normalSizeBytes + i + 2
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[2]]
 			h = (hash << 3) + s
 			if h&c.maskL == 0 {
 				r.previousChunkSizeBytes = c.normalSizeBytes + i + 3
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[3]]
 			h = (hash << 4) + s
 			if h&c.maskL == 0 {
 				r.previousChunkSizeBytes = c.normalSizeBytes + i + 4
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[4]]
 			h = (hash << 5) + s
 			if h&c.maskL == 0 {
 				r.previousChunkSizeBytes = c.normalSizeBytes + i + 5
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[5]]
 			h = (hash << 6) + s
 			if h&c.maskL == 0 {
 				r.previousChunkSizeBytes = c.normalSizeBytes + i + 6
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[6]]
 			h = (hash << 7) + s
 			if h&c.maskL == 0 {
 				r.previousChunkSizeBytes = c.normalSizeBytes + i + 7
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[7]]
 			h = (hash << 8) + s
 			if h&c.maskL == 0 {
 				r.previousChunkSizeBytes = c.normalSizeBytes + i + 8
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			hash = h
 		}
@@ -205,7 +205,7 @@ func (r *fastChunkReader) ReadNextChunk() ([]byte, error) {
 			hash = (hash << 1) + gear[hashRegion[i]]
 			if hash&c.maskL == 0 {
 				r.previousChunkSizeBytes = c.normalSizeBytes + i + 1
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 		}
 	} else if len(d) >= c.minSizeBytes {
@@ -219,49 +219,49 @@ func (r *fastChunkReader) ReadNextChunk() ([]byte, error) {
 			h := (hash << 1) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 1
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[1]]
 			h = (hash << 2) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 2
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[2]]
 			h = (hash << 3) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 3
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[3]]
 			h = (hash << 4) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 4
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[4]]
 			h = (hash << 5) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 5
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[5]]
 			h = (hash << 6) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 6
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[6]]
 			h = (hash << 7) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 7
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			s = (s << 1) + gear[b[7]]
 			h = (hash << 8) + s
 			if h&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 8
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 			hash = h
 		}
@@ -269,13 +269,24 @@ func (r *fastChunkReader) ReadNextChunk() ([]byte, error) {
 			hash = (hash << 1) + gear[hashRegion[i]]
 			if hash&c.maskS == 0 {
 				r.previousChunkSizeBytes = c.minSizeBytes + i + 1
-				return d[:r.previousChunkSizeBytes], nil
+				return d[:r.previousChunkSizeBytes], 1, nil
 			}
 		}
 	} else if len(d) == 0 {
-		return nil, io.EOF
+		return nil, 0, io.EOF
 	}
 
+	// No cutting point was found. The chunk only settles if it is
+	// the maximum size, as opposed to being truncated by end-of-file.
+	// Chunks ending at a cutting point only depend on the data
+	// contained in them, meaning they always settle immediately.
+	//
+	// As the input can't grow after end-of-file is observed, a
+	// truncated chunk is always the final chunk. There is thus no
+	// need to keep track of whether subsequent chunks are settled.
 	r.previousChunkSizeBytes = len(d)
-	return d, nil
+	if len(d) < c.maxSizeBytes {
+		return d, 0, nil
+	}
+	return d, 1, nil
 }

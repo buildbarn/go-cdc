@@ -38,20 +38,21 @@ func TestMaxContentDefinedChunker(t *testing.T) {
 		)
 
 		for totalRead := 0; totalRead < 1024*1024; {
-			chunk1, err1 := chunkReader1.ReadNextChunk()
+			chunk1, settledChunks1, err1 := chunkReader1.ReadNextChunk()
 			require.NoError(t, err1)
 			require.LessOrEqual(t, 2*1024, len(chunk1))
 			require.GreaterOrEqual(t, 16*1024, len(chunk1))
 
-			chunk2, err2 := chunkReader2.ReadNextChunk()
+			chunk2, settledChunks2, err2 := chunkReader2.ReadNextChunk()
 			require.NoError(t, err2)
 			require.Equal(t, chunk1, chunk2)
+			require.Equal(t, settledChunks1, settledChunks2)
 			totalRead += len(chunk1)
 		}
 
-		_, err1 := chunkReader1.ReadNextChunk()
+		_, _, err1 := chunkReader1.ReadNextChunk()
 		require.Equal(t, io.EOF, err1)
-		_, err2 := chunkReader2.ReadNextChunk()
+		_, _, err2 := chunkReader2.ReadNextChunk()
 		require.Equal(t, io.EOF, err2)
 	}
 }
@@ -82,20 +83,21 @@ func FuzzMaxContentDefinedChunker(f *testing.F) {
 		)
 
 		for totalRead := 0; totalRead < len(data); {
-			chunk1, err1 := chunkReader1.ReadNextChunk()
+			chunk1, settledChunks1, err1 := chunkReader1.ReadNextChunk()
 			require.NoError(t, err1)
 			require.LessOrEqual(t, min(minSizeBytes, len(data)), len(chunk1))
 			require.GreaterOrEqual(t, max(maxSizeBytes, 2*minSizeBytes), len(chunk1))
 
-			chunk2, err2 := chunkReader2.ReadNextChunk()
+			chunk2, settledChunks2, err2 := chunkReader2.ReadNextChunk()
 			require.NoError(t, err2)
 			require.Equal(t, chunk1, chunk2)
+			require.Equal(t, settledChunks1, settledChunks2)
 			totalRead += len(chunk1)
 		}
 
-		_, err1 := chunkReader1.ReadNextChunk()
+		_, _, err1 := chunkReader1.ReadNextChunk()
 		require.Equal(t, io.EOF, err1)
-		_, err2 := chunkReader2.ReadNextChunk()
+		_, _, err2 := chunkReader2.ReadNextChunk()
 		require.Equal(t, io.EOF, err2)
 	})
 }

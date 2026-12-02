@@ -40,7 +40,7 @@ func NewMaxContentDefinedChunker(gearTable *GearTable, minSizeBytes, maxSizeByte
 func (c *maxContentDefinedChunker) NewChunkReader(peeker Peeker) ChunkReader {
 	return &maxChunkReader{
 		contentDefinedChunker: c,
-		peeker:                peeker,
+		peeker:                errorStoppingPeeker{Peeker: peeker},
 		chunks:                make([]chunk, 1, c.peekSizeBytes/c.minSizeBytes+1),
 	}
 }
@@ -56,19 +56,20 @@ type chunk struct {
 
 type maxChunkReader struct {
 	contentDefinedChunker *maxContentDefinedChunker
-	peeker                Peeker
+	peeker                errorStoppingPeeker
+	settlementTracker
 
 	chunks []chunk
 }
 
-func (r *maxChunkReader) ReadNextChunk() ([]byte, error) {
+func (r *maxChunkReader) ReadNextChunk() ([]byte, int, error) {
 	// Discard data that was handed out by the previous call.
 	discardedSizeBytes, err := r.peeker.Discard(r.chunks[0].end)
 	for i := range r.chunks {
 		r.chunks[i].end -= discardedSizeBytes
 	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// Gain access to the data corresponding to the next chunk(s).
@@ -79,14 +80,14 @@ func (r *maxChunkReader) ReadNextChunk() ([]byte, error) {
 	c := r.contentDefinedChunker
 	d, err := r.peeker.Peek(c.peekSizeBytes)
 	if err != nil && err != io.EOF {
-		return nil, err
+		return nil, 0, err
 	}
 	if len(d) < 2*c.minSizeBytes {
 		if len(d) == 0 {
-			return nil, io.EOF
+			return nil, 0, io.EOF
 		}
 		r.chunks = append(r.chunks[:0], chunk{end: len(d)})
-		return d, nil
+		return d, r.settleAfter(len(d), c.peekSizeBytes), nil
 	}
 	d = d[:len(d)-c.minSizeBytes]
 
@@ -130,8 +131,10 @@ func (r *maxChunkReader) ReadNextChunk() ([]byte, error) {
 			}
 
 			// Processed maxSizeBytes. Return the first chunk.
+			// It depends on all data in the peek window,
+			// meaning it settles once that has been returned.
 			r.chunks = append(oldChunks, previousChunk, currentChunk)
-			return d[:r.chunks[0].end], nil
+			return d[:r.chunks[0].end], r.settleAfter(r.chunks[0].end, c.peekSizeBytes), nil
 		}
 
 		for i, b := range hashRegion {
