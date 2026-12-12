@@ -51,7 +51,7 @@ func main() {
 				}
 				f.Close()
 			}
-			if duration := time.Now().Sub(timeStart); bestDuration == 0 || bestDuration > duration {
+			if duration := time.Since(timeStart); bestDuration == 0 || bestDuration > duration {
 				bestDuration = duration
 			}
 			if iterationsLeft == 0 {
