@@ -1,7 +1,9 @@
 package cdc
 
 import (
+	"encoding/binary"
 	"io"
+	"math/bits"
 )
 
 type asymmetricExtremumContentDefinedChunker struct {
@@ -58,63 +60,60 @@ func (r *asymmetricExtremumChunkReader) ReadNextChunk() ([]byte, int, error) {
 		return nil, 0, io.EOF
 	}
 
-	// Process eight bytes per iteration.
 	maxValue := d[0]
 	maxPosition := c.minSizeBytes + 1
 	i := 1
-	for ; i+8 <= len(d); i += 8 {
-		b := [8]byte(d[i : i+8])
-		if v := b[0]; v > maxValue && maxPosition >= i+1 {
-			maxValue = v
-			maxPosition = i + 1 + c.minSizeBytes
+	for {
+		// Scan up to the current cutting point for a byte having
+		// a higher value. There is no need to scan if the highest
+		// possible value has already been observed.
+		region := d[:min(len(d), maxPosition)]
+		if maxValue == 0xff {
+			i = len(region)
 		}
-		if v := b[1]; v > maxValue && maxPosition >= i+2 {
-			maxValue = v
-			maxPosition = i + 2 + c.minSizeBytes
+
+		// Compare eight bytes at once by treating them as lanes
+		// of a 64-bit integer. For each lane, the top bit of
+		// lowGreaterEqual is set if the bottom seven bits of
+		// maxValue are at least those of the input. Because the
+		// top bit of each lane is set prior to subtracting,
+		// lanes never borrow from each other.
+		//
+		// The top bits of maxValue and the input take precedence.
+		// Only if those are equal does the comparison of the
+		// bottom seven bits decide.
+		//
+		// As the input is loaded in little endian order, the
+		// lowest lane that is set corresponds to the first byte
+		// having a higher value.
+		const topBits = 0x8080808080808080
+		maxValues := uint64(maxValue) * 0x0101010101010101
+		for ; i+8 <= len(region); i += 8 {
+			v := binary.LittleEndian.Uint64(region[i:])
+			lowGreaterEqual := (maxValues | topBits) - (v &^ topBits)
+			greaterEqual := (maxValues &^ v) | (^(maxValues ^ v) & lowGreaterEqual)
+			if better := ^greaterEqual & topBits; better != 0 {
+				i += bits.TrailingZeros64(better) / 8
+				goto FoundBetter
+			}
 		}
-		if v := b[2]; v > maxValue && maxPosition >= i+3 {
-			maxValue = v
-			maxPosition = i + 3 + c.minSizeBytes
+		for ; i < len(region); i++ {
+			if region[i] > maxValue {
+				goto FoundBetter
+			}
 		}
-		if v := b[3]; v > maxValue && maxPosition >= i+4 {
-			maxValue = v
-			maxPosition = i + 4 + c.minSizeBytes
-		}
-		if v := b[4]; v > maxValue && maxPosition >= i+5 {
-			maxValue = v
-			maxPosition = i + 5 + c.minSizeBytes
-		}
-		if v := b[5]; v > maxValue && maxPosition >= i+6 {
-			maxValue = v
-			maxPosition = i + 6 + c.minSizeBytes
-		}
-		if v := b[6]; v > maxValue && maxPosition >= i+7 {
-			maxValue = v
-			maxPosition = i + 7 + c.minSizeBytes
-		}
-		if v := b[7]; v > maxValue && maxPosition >= i+8 {
-			maxValue = v
-			maxPosition = i + 8 + c.minSizeBytes
-		}
-		if i+8 >= maxPosition {
+		if maxPosition <= len(d) {
 			r.previousChunkSizeBytes = maxPosition
 			return d[:maxPosition], 1, nil
 		}
+		break
+
+	FoundBetter:
+		maxValue = d[i]
+		i++
+		maxPosition = i + c.minSizeBytes
 	}
 
-	// Process the trailing bytes.
-	for i < len(d) {
-		if d[i] <= maxValue {
-			if i+1 == maxPosition {
-				r.previousChunkSizeBytes = maxPosition
-				return d[:maxPosition], 1, nil
-			}
-		} else {
-			maxValue = d[i]
-			maxPosition = i + 1 + c.minSizeBytes
-		}
-		i++
-	}
 	// No cutting point was found. The chunk only settles if it is
 	// the maximum size, as opposed to being truncated by end-of-file.
 	// Chunks ending at a cutting point only depend on the data
