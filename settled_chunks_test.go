@@ -97,6 +97,7 @@ func TestChunkReaderSettledChunks(t *testing.T) {
 	chunkers := map[string]cdc.ContentDefinedChunker{
 		"AE":           cdc.NewAsymmetricExtremumContentDefinedChunker(128, 1024),
 		"SimpleAE":     cdc.NewSimpleAsymmetricExtremumContentDefinedChunker(128, 1024),
+		"SimpleRAM":    cdc.NewSimpleRapidAsymmetricMaximumContentDefinedChunker(128, 1024),
 		"Fast":         cdc.NewFastContentDefinedChunker(gearTable, 1024),
 		"Max":          cdc.NewMaxContentDefinedChunker(gearTable, 128, 1024),
 		"SimpleMax":    cdc.NewSimpleMaxContentDefinedChunker(gearTable, 128, 1024),
@@ -212,6 +213,7 @@ func TestChunkReaderSettledChunksGrowingInput(t *testing.T) {
 	chunkers := map[string]cdc.ContentDefinedChunker{
 		"AE":               cdc.NewAsymmetricExtremumContentDefinedChunker(128, 1024),
 		"SimpleAE":         cdc.NewSimpleAsymmetricExtremumContentDefinedChunker(128, 1024),
+		"SimpleRAM":        cdc.NewSimpleRapidAsymmetricMaximumContentDefinedChunker(128, 1024),
 		"Fast":             cdc.NewFastContentDefinedChunker(gearTable, 1024),
 		"Max":              cdc.NewMaxContentDefinedChunker(gearTable, 128, 1024),
 		"SimpleMax":        cdc.NewSimpleMaxContentDefinedChunker(gearTable, 128, 1024),
