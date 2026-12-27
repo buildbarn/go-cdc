@@ -295,58 +295,73 @@ func (r *repMaxChunkReader) ReadNextChunk() ([]byte, int, error) {
 		// The loop is unrolled manually, as the Go compiler
 		// does not do it. Eight was empirically determined to
 		// give good performance.
+		//
+		// Storing a new cutting point is done by leaving the
+		// loop and reentering it. This causes the compiler to
+		// treat it as unlikely, and place it out of line. If it
+		// were part of the loop, the common case would need to
+		// jump across it for every byte, which is measurably
+		// slower.
 		i := 0
+	HashRegion:
 		for ; i+8 <= len(hashRegion); i += 8 {
 			b := [8]byte(hashRegion[i : i+8])
 			s := gear[b[0]]
 			h := (currentHash << 1) + s
 			if bestHash < h {
-				bestHash = h
-				oldChunks = append(oldChunks, currentChunk+i+1)
+				i += 1
+				goto FoundBetter
 			}
 			s = (s << 1) + gear[b[1]]
 			h = (currentHash << 2) + s
 			if bestHash < h {
-				bestHash = h
-				oldChunks = append(oldChunks, currentChunk+i+2)
+				i += 2
+				goto FoundBetter
 			}
 			s = (s << 1) + gear[b[2]]
 			h = (currentHash << 3) + s
 			if bestHash < h {
-				bestHash = h
-				oldChunks = append(oldChunks, currentChunk+i+3)
+				i += 3
+				goto FoundBetter
 			}
 			s = (s << 1) + gear[b[3]]
 			h = (currentHash << 4) + s
 			if bestHash < h {
-				bestHash = h
-				oldChunks = append(oldChunks, currentChunk+i+4)
+				i += 4
+				goto FoundBetter
 			}
 			s = (s << 1) + gear[b[4]]
 			h = (currentHash << 5) + s
 			if bestHash < h {
-				bestHash = h
-				oldChunks = append(oldChunks, currentChunk+i+5)
+				i += 5
+				goto FoundBetter
 			}
 			s = (s << 1) + gear[b[5]]
 			h = (currentHash << 6) + s
 			if bestHash < h {
-				bestHash = h
-				oldChunks = append(oldChunks, currentChunk+i+6)
+				i += 6
+				goto FoundBetter
 			}
 			s = (s << 1) + gear[b[6]]
 			h = (currentHash << 7) + s
 			if bestHash < h {
-				bestHash = h
-				oldChunks = append(oldChunks, currentChunk+i+7)
+				i += 7
+				goto FoundBetter
 			}
 			s = (s << 1) + gear[b[7]]
 			h = (currentHash << 8) + s
 			if bestHash < h {
-				bestHash = h
-				oldChunks = append(oldChunks, currentChunk+i+8)
+				i += 8
+				goto FoundBetter
 			}
 			currentHash = h
+			continue
+
+		FoundBetter:
+			currentHash = h
+			bestHash = h
+			oldChunks = append(oldChunks, currentChunk+i)
+			goto HashRegion
 		}
 		for ; i < len(hashRegion); i++ {
 			currentHash = (currentHash << 1) + gear[hashRegion[i]]
