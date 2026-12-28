@@ -137,21 +137,96 @@ func (r *maxChunkReader) ReadNextChunk() ([]byte, int, error) {
 			return d[:r.chunks[0].end], r.settleAfter(r.chunks[0].end, c.peekSizeBytes), nil
 		}
 
-		for i, b := range hashRegion {
-			currentChunk.hash = (currentChunk.hash << 1) + gear[b]
-			if currentChunk.hash > previousChunk.hash {
-				// A cutting point has been found that is more
-				// favorable than the previous one. Collapse
-				// the current chunk into previous ones.
-				for len(oldChunks) > 0 && currentChunk.hash > oldChunks[len(oldChunks)-1].hash {
+		// Process eight bytes per iteration. Storing a new
+		// cutting point is done by leaving the loop and
+		// reentering it, so that the compiler places it out of
+		// line. RepMaxCDC does the same.
+		currentHash := currentChunk.hash
+		bestHash := previousChunk.hash
+		i := 0
+	HashRegion:
+		for ; i+8 <= len(hashRegion); i += 8 {
+			b := [8]byte(hashRegion[i : i+8])
+			s := gear[b[0]]
+			h := (currentHash << 1) + s
+			if bestHash < h {
+				i += 1
+				goto FoundBetter
+			}
+			s = (s << 1) + gear[b[1]]
+			h = (currentHash << 2) + s
+			if bestHash < h {
+				i += 2
+				goto FoundBetter
+			}
+			s = (s << 1) + gear[b[2]]
+			h = (currentHash << 3) + s
+			if bestHash < h {
+				i += 3
+				goto FoundBetter
+			}
+			s = (s << 1) + gear[b[3]]
+			h = (currentHash << 4) + s
+			if bestHash < h {
+				i += 4
+				goto FoundBetter
+			}
+			s = (s << 1) + gear[b[4]]
+			h = (currentHash << 5) + s
+			if bestHash < h {
+				i += 5
+				goto FoundBetter
+			}
+			s = (s << 1) + gear[b[5]]
+			h = (currentHash << 6) + s
+			if bestHash < h {
+				i += 6
+				goto FoundBetter
+			}
+			s = (s << 1) + gear[b[6]]
+			h = (currentHash << 7) + s
+			if bestHash < h {
+				i += 7
+				goto FoundBetter
+			}
+			s = (s << 1) + gear[b[7]]
+			h = (currentHash << 8) + s
+			if bestHash < h {
+				i += 8
+				goto FoundBetter
+			}
+			currentHash = h
+			continue
+
+		FoundBetter:
+			// A cutting point has been found that is more
+			// favorable than the previous one. Collapse
+			// the current chunk into previous ones.
+			currentHash = h
+			bestHash = h
+			for len(oldChunks) > 0 && bestHash > oldChunks[len(oldChunks)-1].hash {
+				oldChunks = oldChunks[:len(oldChunks)-1]
+			}
+			previousChunk = chunk{
+				hash: bestHash,
+				end:  currentChunk.end + i,
+			}
+			goto HashRegion
+		}
+		for ; i < len(hashRegion); i++ {
+			currentHash = (currentHash << 1) + gear[hashRegion[i]]
+			if bestHash < currentHash {
+				bestHash = currentHash
+				for len(oldChunks) > 0 && bestHash > oldChunks[len(oldChunks)-1].hash {
 					oldChunks = oldChunks[:len(oldChunks)-1]
 				}
 				previousChunk = chunk{
-					hash: currentChunk.hash,
+					hash: bestHash,
 					end:  currentChunk.end + i + 1,
 				}
 			}
 		}
+		currentChunk.hash = currentHash
 		currentChunk.end += len(hashRegion)
 	}
 }
