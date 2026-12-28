@@ -1,6 +1,8 @@
 package cdc
 
 import (
+	"bytes"
+	"encoding/binary"
 	"io"
 	"math/bits"
 	"slices"
@@ -181,14 +183,18 @@ func (r *repLexChunkReader) ReadNextChunk() ([]byte, int, error) {
 		goto MatchSlow
 	}
 
-	// Optimize the case where we haven't yet matched any leading
-	// bytes, and the region to scan is still sufficiently large.
-	// In that case we may do some loop unrolling to compare eight
-	// bytes at once, similar to what we do for plain RepMaxCDC.
 MatchFirstBytes:
-	const bytesPerRound = 8
-	if easyRegion := uncompletedRegion[currentChunk:min(len(uncompletedRegion), firstBestChunks.last+minSizeBytes+bytesPerRound-2)]; len(easyRegion) >= 2*bytesPerRound-1 {
-		bestFirstBytes := uint64(sbox[uncompletedRegion[lastBestChunk]])<<56 |
+	// Optimize the case where we haven't yet matched any leading
+	// bytes, and the region to scan is still sufficiently large. In
+	// that case we may compare eight bytes at once, processing
+	// blocks of eight offsets per iteration.
+	//
+	// Stop before reaching the last offset at which a better cutting
+	// point may be placed. The code that compares individual bytes
+	// needs to process it, so that chunks are completed.
+	if maxOffset := min(firstBestChunks.last+minSizeBytes-9, len(uncompletedRegion)-16); currentChunk <= maxOffset {
+		bestFirstByte := sbox[uncompletedRegion[lastBestChunk]]
+		bestFirstBytes := uint64(bestFirstByte)<<56 |
 			uint64(sbox[uncompletedRegion[lastBestChunk+1]])<<48 |
 			uint64(sbox[uncompletedRegion[lastBestChunk+2]])<<40 |
 			uint64(sbox[uncompletedRegion[lastBestChunk+3]])<<32 |
@@ -196,79 +202,233 @@ MatchFirstBytes:
 			uint64(sbox[uncompletedRegion[lastBestChunk+5]])<<16 |
 			uint64(sbox[uncompletedRegion[lastBestChunk+6]])<<8 |
 			uint64(sbox[uncompletedRegion[lastBestChunk+7]])
-		currentFirstBytes := uint64(sbox[easyRegion[0]])<<48 |
-			uint64(sbox[easyRegion[1]])<<40 |
-			uint64(sbox[easyRegion[2]])<<32 |
-			uint64(sbox[easyRegion[3]])<<24 |
-			uint64(sbox[easyRegion[4]])<<16 |
-			uint64(sbox[easyRegion[5]])<<8 |
-			uint64(sbox[easyRegion[6]])
-		i := bytesPerRound - 1
-		for ; i+bytesPerRound <= len(easyRegion); i += bytesPerRound {
-			b := [bytesPerRound]byte(easyRegion[i : i+bytesPerRound])
-			newFirstBytes := uint64(sbox[b[0]])
-			mergedFirstBytes := (currentFirstBytes << 8) | newFirstBytes
-			if mergedFirstBytes >= bestFirstBytes {
-				currentChunk -= 7
-				goto MaybeFoundBetter
-			}
-			newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[1]])
-			mergedFirstBytes = (currentFirstBytes << 16) | newFirstBytes
-			if mergedFirstBytes >= bestFirstBytes {
-				currentChunk -= 6
-				goto MaybeFoundBetter
-			}
-			newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[2]])
-			mergedFirstBytes = (currentFirstBytes << 24) | newFirstBytes
-			if mergedFirstBytes >= bestFirstBytes {
-				currentChunk -= 5
-				goto MaybeFoundBetter
-			}
-			newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[3]])
-			mergedFirstBytes = (currentFirstBytes << 32) | newFirstBytes
-			if mergedFirstBytes >= bestFirstBytes {
-				currentChunk -= 4
-				goto MaybeFoundBetter
-			}
-			newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[4]])
-			mergedFirstBytes = (currentFirstBytes << 40) | newFirstBytes
-			if mergedFirstBytes >= bestFirstBytes {
-				currentChunk -= 3
-				goto MaybeFoundBetter
-			}
-			newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[5]])
-			mergedFirstBytes = (currentFirstBytes << 48) | newFirstBytes
-			if mergedFirstBytes >= bestFirstBytes {
-				currentChunk -= 2
-				goto MaybeFoundBetter
-			}
-			newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[6]])
-			mergedFirstBytes = (currentFirstBytes << 56) | newFirstBytes
-			if mergedFirstBytes >= bestFirstBytes {
-				currentChunk -= 1
-				goto MaybeFoundBetter
-			}
-			newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[7]])
-			mergedFirstBytes = newFirstBytes
-			if mergedFirstBytes >= bestFirstBytes {
-				goto MaybeFoundBetter
-			}
-			currentFirstBytes = mergedFirstBytes
-			continue
+		var mergedFirstBytes uint64
+		i := currentChunk
+		if bestFirstByte == 0xff {
+			// The best potential cutting point starts with
+			// the byte that has the highest possible value.
+			// Any better one needs to start with the same
+			// byte. Use this to skip blocks in which this
+			// byte does not occur.
+			//
+			// If it does occur, compare all offsets in the
+			// block, even though most don't start with the
+			// right byte. This keeps branches predictable,
+			// meaning that performance remains acceptable if
+			// the byte occurs frequently. It does mean that
+			// the first byte needs to be part of the
+			// comparison, as it rejects those offsets.
+			//
+			// Calling bytes.IndexByte() is relatively
+			// expensive if it only skips a small amount of
+			// data. Only do so after observing multiple
+			// blocks in a row that don't contain the byte.
+			const lowBits, topBits = 0x0101010101010101, 0x8080808080808080
+			const minNonMatchingBlocks = 4
+			repeatedFirstByte := uint64(uncompletedRegion[lastBestChunk]) * lowBits
+			var currentBytes, nextBytes uint64
+			nextBytesOffset := -1
+			nonMatchingBlocks := 0
+			for i <= maxOffset {
+				// Bytes that are equal become zero. Check
+				// whether there are any by letting those
+				// borrow.
+				difference := binary.LittleEndian.Uint64(uncompletedRegion[i:]) ^ repeatedFirstByte
+				if (difference-lowBits)&^difference&topBits == 0 {
+					i += 8
+					nonMatchingBlocks++
+					if nonMatchingBlocks < minNonMatchingBlocks {
+						continue
+					}
 
-		MaybeFoundBetter:
-			currentChunk += i
-			if mergedFirstBytes == bestFirstBytes {
-				// First eight bytes match those at the
-				// best known offset. Continue byte-wise
-				// matching.
-				matchLength = bytesPerRound
-				goto MatchSlow
+					// The byte does not seem to occur
+					// frequently. Use bytes.IndexByte()
+					// to jump to the next occurrence,
+					// as it is a lot faster at skipping
+					// large amounts of data.
+					nonMatchingBlocks = 0
+					distance := bytes.IndexByte(uncompletedRegion[i:maxOffset+8], uncompletedRegion[lastBestChunk])
+					if distance < 0 {
+						i = maxOffset + 8
+						break
+					}
+					i += distance
+					if i > maxOffset {
+						break
+					}
+
+					// Only compare this occurrence, as
+					// the ones following it are likely
+					// not nearby.
+					mergedFirstBytes = uint64(sbox[uncompletedRegion[i]])<<56 |
+						uint64(sbox[uncompletedRegion[i+1]])<<48 |
+						uint64(sbox[uncompletedRegion[i+2]])<<40 |
+						uint64(sbox[uncompletedRegion[i+3]])<<32 |
+						uint64(sbox[uncompletedRegion[i+4]])<<24 |
+						uint64(sbox[uncompletedRegion[i+5]])<<16 |
+						uint64(sbox[uncompletedRegion[i+6]])<<8 |
+						uint64(sbox[uncompletedRegion[i+7]])
+					if mergedFirstBytes >= bestFirstBytes {
+						goto MaybeFoundBetter
+					}
+					i++
+					continue
+				}
+				nonMatchingBlocks = 0
+
+				// Load the block and the one following
+				// it. Reuse the latter if the previous
+				// block was compared as well.
+				if nextBytesOffset == i {
+					currentBytes = nextBytes
+				} else {
+					currentBytes = uint64(sbox[uncompletedRegion[i]])<<56 |
+						uint64(sbox[uncompletedRegion[i+1]])<<48 |
+						uint64(sbox[uncompletedRegion[i+2]])<<40 |
+						uint64(sbox[uncompletedRegion[i+3]])<<32 |
+						uint64(sbox[uncompletedRegion[i+4]])<<24 |
+						uint64(sbox[uncompletedRegion[i+5]])<<16 |
+						uint64(sbox[uncompletedRegion[i+6]])<<8 |
+						uint64(sbox[uncompletedRegion[i+7]])
+				}
+				nextBytesOffset = i + 8
+				nextBytes = uint64(sbox[uncompletedRegion[i+8]])<<56 |
+					uint64(sbox[uncompletedRegion[i+9]])<<48 |
+					uint64(sbox[uncompletedRegion[i+10]])<<40 |
+					uint64(sbox[uncompletedRegion[i+11]])<<32 |
+					uint64(sbox[uncompletedRegion[i+12]])<<24 |
+					uint64(sbox[uncompletedRegion[i+13]])<<16 |
+					uint64(sbox[uncompletedRegion[i+14]])<<8 |
+					uint64(sbox[uncompletedRegion[i+15]])
+				mergedFirstBytes = currentBytes
+				if mergedFirstBytes >= bestFirstBytes {
+					goto MaybeFoundBetter
+				}
+				mergedFirstBytes = (currentBytes << 8) | (nextBytes >> 56)
+				if mergedFirstBytes >= bestFirstBytes {
+					i += 1
+					goto MaybeFoundBetter
+				}
+				mergedFirstBytes = (currentBytes << 16) | (nextBytes >> 48)
+				if mergedFirstBytes >= bestFirstBytes {
+					i += 2
+					goto MaybeFoundBetter
+				}
+				mergedFirstBytes = (currentBytes << 24) | (nextBytes >> 40)
+				if mergedFirstBytes >= bestFirstBytes {
+					i += 3
+					goto MaybeFoundBetter
+				}
+				mergedFirstBytes = (currentBytes << 32) | (nextBytes >> 32)
+				if mergedFirstBytes >= bestFirstBytes {
+					i += 4
+					goto MaybeFoundBetter
+				}
+				mergedFirstBytes = (currentBytes << 40) | (nextBytes >> 24)
+				if mergedFirstBytes >= bestFirstBytes {
+					i += 5
+					goto MaybeFoundBetter
+				}
+				mergedFirstBytes = (currentBytes << 48) | (nextBytes >> 16)
+				if mergedFirstBytes >= bestFirstBytes {
+					i += 6
+					goto MaybeFoundBetter
+				}
+				mergedFirstBytes = (currentBytes << 56) | (nextBytes >> 8)
+				if mergedFirstBytes >= bestFirstBytes {
+					i += 7
+					goto MaybeFoundBetter
+				}
+				i += 8
 			}
-			matchLength = bits.LeadingZeros64(mergedFirstBytes^bestFirstBytes) >> 3
-			goto FoundBetter
+		} else {
+			// Unroll the loop, similar to what we do for
+			// plain RepMaxCDC.
+			currentFirstBytes := uint64(sbox[uncompletedRegion[i]])<<48 |
+				uint64(sbox[uncompletedRegion[i+1]])<<40 |
+				uint64(sbox[uncompletedRegion[i+2]])<<32 |
+				uint64(sbox[uncompletedRegion[i+3]])<<24 |
+				uint64(sbox[uncompletedRegion[i+4]])<<16 |
+				uint64(sbox[uncompletedRegion[i+5]])<<8 |
+				uint64(sbox[uncompletedRegion[i+6]])
+
+			// Comparing the final block, starting at maxOffset,
+			// requires access to 15 bytes. The first seven
+			// bytes of every block have already been loaded.
+			// Let j refer to the ones following it, as
+			// computing i for every block is slower.
+			region := uncompletedRegion[:maxOffset+15]
+			j := i + 7
+			for ; j+8 <= len(region); j += 8 {
+				b := [8]byte(region[j : j+8])
+				newFirstBytes := uint64(sbox[b[0]])
+				mergedFirstBytes = (currentFirstBytes << 8) | newFirstBytes
+				if mergedFirstBytes >= bestFirstBytes {
+					i = j - 7
+					goto MaybeFoundBetter
+				}
+				newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[1]])
+				mergedFirstBytes = (currentFirstBytes << 16) | newFirstBytes
+				if mergedFirstBytes >= bestFirstBytes {
+					i = j - 6
+					goto MaybeFoundBetter
+				}
+				newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[2]])
+				mergedFirstBytes = (currentFirstBytes << 24) | newFirstBytes
+				if mergedFirstBytes >= bestFirstBytes {
+					i = j - 5
+					goto MaybeFoundBetter
+				}
+				newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[3]])
+				mergedFirstBytes = (currentFirstBytes << 32) | newFirstBytes
+				if mergedFirstBytes >= bestFirstBytes {
+					i = j - 4
+					goto MaybeFoundBetter
+				}
+				newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[4]])
+				mergedFirstBytes = (currentFirstBytes << 40) | newFirstBytes
+				if mergedFirstBytes >= bestFirstBytes {
+					i = j - 3
+					goto MaybeFoundBetter
+				}
+				newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[5]])
+				mergedFirstBytes = (currentFirstBytes << 48) | newFirstBytes
+				if mergedFirstBytes >= bestFirstBytes {
+					i = j - 2
+					goto MaybeFoundBetter
+				}
+				newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[6]])
+				mergedFirstBytes = (currentFirstBytes << 56) | newFirstBytes
+				if mergedFirstBytes >= bestFirstBytes {
+					i = j - 1
+					goto MaybeFoundBetter
+				}
+				newFirstBytes = (newFirstBytes << 8) | uint64(sbox[b[7]])
+				mergedFirstBytes = newFirstBytes
+				if mergedFirstBytes >= bestFirstBytes {
+					i = j
+					goto MaybeFoundBetter
+				}
+				currentFirstBytes = mergedFirstBytes
+			}
+			i = j - 7
 		}
-		currentChunk += i + 1 - bytesPerRound
+
+		// Too few offsets remain to process a full block.
+		// Process those byte-wise.
+		currentChunk = i
+		goto MatchSlow
+
+	MaybeFoundBetter:
+		currentChunk = i
+		if mergedFirstBytes == bestFirstBytes {
+			// First eight bytes match those at the best known
+			// offset. Continue byte-wise matching.
+			matchLength = 8
+			goto MatchSlow
+		}
+		matchLength = bits.LeadingZeros64(mergedFirstBytes^bestFirstBytes) >> 3
+		goto FoundBetter
 	}
 	goto MatchSlow
 
