@@ -275,3 +275,37 @@ func TestChunkReaderSettledChunksGrowingInput(t *testing.T) {
 		})
 	}
 }
+
+func TestRepLexSettledChunksLookahead(t *testing.T) {
+	// RepLexCDC may reject a potential cutting point by looking at
+	// data that comes after it. If this data lies past the end of the
+	// chunks that have been returned, it must not report any chunks
+	// that depend on it as being settled.
+	//
+	// In this input the cutting point at offset 18 is slightly more
+	// preferable than the one at offset 34. This is determined by the
+	// byte at offset 37, while the second chunk ends at offset 36.
+	const minSizeBytes = 18
+	data1 := make([]byte, 12*minSizeBytes)
+	copy(data1[18:], []byte{0xff, 0x80, 0x80, 0x20})
+	copy(data1[34:], []byte{0xff, 0x80, 0x80, 0x10})
+	data2 := append([]byte(nil), data1...)
+	data2[37] = 0xff
+
+	for name, chunker := range map[string]cdc.ContentDefinedChunker{
+		"RepLex":       cdc.NewRepLexContentDefinedChunker(&cdc.NoSubstitutionBox, minSizeBytes, 8*minSizeBytes),
+		"SimpleRepLex": cdc.NewSimpleRepLexContentDefinedChunker(&cdc.NoSubstitutionBox, minSizeBytes, 8*minSizeBytes),
+	} {
+		t.Run(name, func(t *testing.T) {
+			result1 := chunkWithSettlement(t, chunker, cdc.NewBytesPeeker(data1))
+			require.Equal(t, []int{18, 18}, result1.sizes[:2])
+
+			// Changing the byte at offset 37 causes the first
+			// chunk to change. It can thus not be settled after
+			// only returning the first 36 bytes.
+			result2 := chunkWithSettlement(t, chunker, cdc.NewBytesPeeker(data2))
+			require.Equal(t, 34, result2.sizes[0])
+			require.Equal(t, []int{0, 0}, result1.settledChunks[:2])
+		})
+	}
+}

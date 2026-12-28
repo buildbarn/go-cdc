@@ -364,6 +364,20 @@ MatchSlow:
 		// completedRegionSizeBytes into the uncompleted region.
 		// Once that data has been returned, these chunks become
 		// settled.
+		//
+		// When comparing eight bytes at once, candidates close to
+		// the end of the region may have been rejected based on
+		// up to six bytes past it. Those bytes need to be
+		// accounted for as well. This never exceeds the amount of
+		// data that is available, or what is needed to compare
+		// minSizeBytes of the final candidate.
+		completedRegionSizeBytes = max(
+			completedRegionSizeBytes,
+			min(
+				firstBestChunks.last+minSizeBytes+min(6, minSizeBytes-1),
+				len(uncompletedRegion),
+			),
+		)
 		settleOffset := r.getChunkOffset() + int64(len(d)-len(uncompletedRegion)+completedRegionSizeBytes)
 		uncompletedRegion = uncompletedRegion[minSizeBytes+firstBestChunks.last:]
 		previousCompleteChunksCount := len(completeChunks)
