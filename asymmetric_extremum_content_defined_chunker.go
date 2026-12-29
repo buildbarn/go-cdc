@@ -73,26 +73,27 @@ func (r *asymmetricExtremumChunkReader) ReadNextChunk() ([]byte, int, error) {
 		}
 
 		// Compare eight bytes at once by treating them as lanes
-		// of a 64-bit integer. For each lane, the top bit of
-		// lowGreaterEqual is set if the bottom seven bits of
-		// maxValue are at least those of the input. Because the
-		// top bit of each lane is set prior to subtracting,
-		// lanes never borrow from each other.
+		// of a 64-bit integer. A byte is higher than maxValue if
+		// adding it to the inverse of maxValue overflows. Compute
+		// the average of the two instead of the sum, so that the
+		// overflow ends up in the top bit of the same lane,
+		// without affecting the next one.
 		//
-		// The top bits of maxValue and the input take precedence.
-		// Only if those are equal does the comparison of the
-		// bottom seven bits decide.
+		// This is similar to the filter used by RepLexCDC for
+		// skipping data. However, that one may also let through
+		// bytes that are one too low. The comparison needs to be
+		// exact in this case, as it is used to obtain the
+		// position of the byte.
 		//
 		// As the input is loaded in little endian order, the
 		// lowest lane that is set corresponds to the first byte
 		// having a higher value.
 		const topBits = 0x8080808080808080
-		maxValues := uint64(maxValue) * 0x0101010101010101
+		invertedMaxValues := uint64(^maxValue) * 0x0101010101010101
 		for ; i+8 <= len(region); i += 8 {
 			v := binary.LittleEndian.Uint64(region[i:])
-			lowGreaterEqual := (maxValues | topBits) - (v &^ topBits)
-			greaterEqual := (maxValues &^ v) | (^(maxValues ^ v) & lowGreaterEqual)
-			if better := ^greaterEqual & topBits; better != 0 {
+			averages := v&invertedMaxValues + (v^invertedMaxValues)>>1&^topBits
+			if better := averages & topBits; better != 0 {
 				i += bits.TrailingZeros64(better) / 8
 				goto FoundBetter
 			}
