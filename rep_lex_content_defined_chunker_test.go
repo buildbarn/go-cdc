@@ -12,6 +12,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// repLexSubstitutionBoxes contains the substitution boxes against which
+// RepLexCDC is tested. NoSubstitutionBox is special, as it causes an
+// implementation to be used that does not perform any substitution.
+var repLexSubstitutionBoxes = map[string]*cdc.SubstitutionBox{
+	"Unseeded": &cdc.NoSubstitutionBox,
+	"Seeded":   cdc.NewSeededSubstitutionBox([]byte("Hello")),
+}
+
+// invertSubstitution returns data that becomes equal to the provided
+// data after applying the substitution box. This makes it possible to
+// use the same test vectors, regardless of the substitution box used.
+func invertSubstitution(substitutionBox *cdc.SubstitutionBox, data []byte) []byte {
+	var inverse [256]byte
+	for i, v := range substitutionBox {
+		inverse[v] = byte(i)
+	}
+	inverted := make([]byte, 0, len(data))
+	for _, b := range data {
+		inverted = append(inverted, inverse[b])
+	}
+	return inverted
+}
+
 func TestRepLexContentDefinedChunkerNewChunkReader(t *testing.T) {
 	t.Run("Static", func(t *testing.T) {
 		for _, testCase := range []struct {
@@ -148,78 +171,86 @@ func TestRepLexContentDefinedChunkerNewChunkReader(t *testing.T) {
 			},
 		} {
 			t.Run(fmt.Sprintf("%d/%d/%s", testCase.minSizeBytes, testCase.horizonSizeBytes, testCase.data), func(t *testing.T) {
-				chunker := cdc.NewRepLexContentDefinedChunker(
-					&cdc.NoSubstitutionBox,
-					testCase.minSizeBytes,
-					testCase.horizonSizeBytes,
-				)
-				chunkReader := chunker.NewChunkReader(
-					bufio.NewReader(bytes.NewBufferString(testCase.data)),
-				)
+				for name, substitutionBox := range repLexSubstitutionBoxes {
+					t.Run(name, func(t *testing.T) {
+						chunker := cdc.NewRepLexContentDefinedChunker(
+							substitutionBox,
+							testCase.minSizeBytes,
+							testCase.horizonSizeBytes,
+						)
+						chunkReader := chunker.NewChunkReader(
+							bufio.NewReader(bytes.NewReader(invertSubstitution(substitutionBox, []byte(testCase.data)))),
+						)
 
-				for _, cut := range testCase.cuts {
-					chunk, _, err := chunkReader.ReadNextChunk()
-					require.NoError(t, err)
-					require.Len(t, chunk, cut)
+						for _, cut := range testCase.cuts {
+							chunk, _, err := chunkReader.ReadNextChunk()
+							require.NoError(t, err)
+							require.Len(t, chunk, cut)
+						}
+
+						_, _, err := chunkReader.ReadNextChunk()
+						require.Equal(t, io.EOF, err)
+					})
 				}
-
-				_, _, err := chunkReader.ReadNextChunk()
-				require.Equal(t, io.EOF, err)
 			})
 		}
 	})
 
 	t.Run("Random", func(t *testing.T) {
-		// Test that RepLexContentDefinedChunker behaves the
-		// same way as SimpleRepLexContentDefinedChunker.
-		seed := rand.Int63()
-		r1 := rand.New(rand.NewSource(seed))
-		r2 := rand.New(rand.NewSource(seed))
+		for name, substitutionBox := range repLexSubstitutionBoxes {
+			t.Run(name, func(t *testing.T) {
+				// Test that RepLexContentDefinedChunker behaves the
+				// same way as SimpleRepLexContentDefinedChunker.
+				seed := rand.Int63()
+				r1 := rand.New(rand.NewSource(seed))
+				r2 := rand.New(rand.NewSource(seed))
 
-		for horizonSizeBytes := 0; horizonSizeBytes <= 16*1024; horizonSizeBytes += 2 * 1024 {
-			t.Run(fmt.Sprintf("Horizon=%d", horizonSizeBytes), func(t *testing.T) {
-				chunker1 := cdc.NewSimpleRepLexContentDefinedChunker(
-					&cdc.NoSubstitutionBox,
-					/* minSizeBytes = */ 2*1024,
-					horizonSizeBytes,
-				)
-				chunker2 := cdc.NewRepLexContentDefinedChunker(
-					&cdc.NoSubstitutionBox,
-					/* minSizeBytes = */ 2*1024,
-					horizonSizeBytes,
-				)
+				for horizonSizeBytes := 0; horizonSizeBytes <= 16*1024; horizonSizeBytes += 2 * 1024 {
+					t.Run(fmt.Sprintf("Horizon=%d", horizonSizeBytes), func(t *testing.T) {
+						chunker1 := cdc.NewSimpleRepLexContentDefinedChunker(
+							substitutionBox,
+							/* minSizeBytes = */ 2*1024,
+							horizonSizeBytes,
+						)
+						chunker2 := cdc.NewRepLexContentDefinedChunker(
+							substitutionBox,
+							/* minSizeBytes = */ 2*1024,
+							horizonSizeBytes,
+						)
 
-				for i := 0; i < 100; i++ {
-					chunkReader1 := chunker1.NewChunkReader(
-						bufio.NewReaderSize(io.LimitReader(r1, 1024*1024), 64*1024),
-					)
-					chunkReader2 := chunker2.NewChunkReader(
-						bufio.NewReaderSize(io.LimitReader(r2, 1024*1024), 64*1024),
-					)
+						for i := 0; i < 100; i++ {
+							chunkReader1 := chunker1.NewChunkReader(
+								bufio.NewReaderSize(io.LimitReader(r1, 1024*1024), 64*1024),
+							)
+							chunkReader2 := chunker2.NewChunkReader(
+								bufio.NewReaderSize(io.LimitReader(r2, 1024*1024), 64*1024),
+							)
 
-					// RepLexCDC stops comparing sequences at the first byte that
-					// differs, while SimpleRepLexCDC always compares minSizeBytes.
-					// RepLexCDC may therefore settle chunks earlier, but never later.
-					var totalSettledChunks1, totalSettledChunks2 int
-					for totalRead := 0; totalRead < 1024*1024; {
-						chunk1, settledChunks1, err1 := chunkReader1.ReadNextChunk()
-						require.NoError(t, err1)
-						require.LessOrEqual(t, 2*1024, len(chunk1))
-						require.Greater(t, 4*1024, len(chunk1))
+							// RepLexCDC stops comparing sequences at the first byte that
+							// differs, while SimpleRepLexCDC always compares minSizeBytes.
+							// RepLexCDC may therefore settle chunks earlier, but never later.
+							var totalSettledChunks1, totalSettledChunks2 int
+							for totalRead := 0; totalRead < 1024*1024; {
+								chunk1, settledChunks1, err1 := chunkReader1.ReadNextChunk()
+								require.NoError(t, err1)
+								require.LessOrEqual(t, 2*1024, len(chunk1))
+								require.Greater(t, 4*1024, len(chunk1))
 
-						chunk2, settledChunks2, err2 := chunkReader2.ReadNextChunk()
-						require.NoError(t, err2)
-						require.Equal(t, chunk1, chunk2)
-						totalSettledChunks1 += settledChunks1
-						totalSettledChunks2 += settledChunks2
-						require.GreaterOrEqual(t, totalSettledChunks2, totalSettledChunks1)
-						totalRead += len(chunk1)
-					}
+								chunk2, settledChunks2, err2 := chunkReader2.ReadNextChunk()
+								require.NoError(t, err2)
+								require.Equal(t, chunk1, chunk2)
+								totalSettledChunks1 += settledChunks1
+								totalSettledChunks2 += settledChunks2
+								require.GreaterOrEqual(t, totalSettledChunks2, totalSettledChunks1)
+								totalRead += len(chunk1)
+							}
 
-					_, _, err1 := chunkReader1.ReadNextChunk()
-					require.Equal(t, io.EOF, err1)
-					_, _, err2 := chunkReader2.ReadNextChunk()
-					require.Equal(t, io.EOF, err2)
+							_, _, err1 := chunkReader1.ReadNextChunk()
+							require.Equal(t, io.EOF, err1)
+							_, _, err2 := chunkReader2.ReadNextChunk()
+							require.Equal(t, io.EOF, err2)
+						}
+					})
 				}
 			})
 		}
