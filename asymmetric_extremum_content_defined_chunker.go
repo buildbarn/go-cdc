@@ -79,12 +79,6 @@ func (r *asymmetricExtremumChunkReader) ReadNextChunk() ([]byte, int, error) {
 		// overflow ends up in the top bit of the same lane,
 		// without affecting the next one.
 		//
-		// This is similar to the filter used by RepLexCDC for
-		// skipping data. However, that one may also let through
-		// bytes that are one too low. The comparison needs to be
-		// exact in this case, as it is used to obtain the
-		// position of the byte.
-		//
 		// As the input is loaded in little endian order, the
 		// lowest lane that is set corresponds to the first byte
 		// having a higher value.
